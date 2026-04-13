@@ -1,0 +1,283 @@
+hybrid img process + fuzzy dm
+
+!git clone https://github.com/facebookresearch/detectron2.git
+%cd detectron2
+!pip install -e .
+
+
+
+
+import json, os, shutil
+
+def fix_annotations(src_json, dst_json):
+    with open(src_json, "r") as f:
+        data = json.load(f)
+
+    # FIX: category_id must be 1 (COCO is 1-based), NOT 0.
+    # Original code used 0 which breaks Detectron2's category mapping.
+    for ann in data["annotations"]:
+        ann["category_id"] = 1
+
+    # FIX: Category id must match — use id=1 consistently
+    data["categories"] = [{"id": 1, "name": "dent", "supercategory": "damage"}]
+
+    with open(dst_json, "w") as f:
+        json.dump(data, f)
+
+    print(f"✅ Fixed: {src_json}  →  {dst_json}")
+    print(f"   Total annotations: {len(data['annotations'])}")
+    print(f"   Total images     : {len(data['images'])}")
+    print(f"   Categories       : {data['categories']}")
+
+fix_annotations(
+    "/content/dent-1/train/_annotations.coco.json",
+    "/content/train_fixed_annotations.json"
+)
+fix_annotations(
+    "/content/dent-1/valid/_annotations.coco.json",
+    "/content/val_fixed_annotations.json"
+)
+
+
+
+TRAIN_JSON = "/content/train_fixed_annotations.json"
+TRAIN_IMG  = "/content/dent-1/train"
+VAL_JSON   = "/content/val_fixed_annotations.json"
+VAL_IMG    = "/content/dent-1/valid"
+
+from detectron2.data.datasets import register_coco_instances
+register_coco_instances("dent_train", {}, TRAIN_JSON, TRAIN_IMG)
+register_coco_instances("dent_val", {}, VAL_JSON, VAL_IMG)
+
+
+
+
+import torch
+import torch.nn as nn
+import cv2
+import numpy as np
+
+from skimage.metrics import structural_similarity as ssim
+
+from detectron2.engine import DefaultTrainer
+from detectron2.config import get_cfg
+from detectron2 import model_zoo
+from detectron2.modeling import ROI_HEADS_REGISTRY
+from detectron2.modeling.roi_heads import StandardROIHeads
+
+
+def compute_cdm_mask(mask, hsv_img):
+    roi_pixels = hsv_img[mask]
+
+    if len(roi_pixels) == 0:
+        return 0.0
+
+    roi_mean = np.mean(roi_pixels, axis=0)
+
+    dilated = cv2.dilate(mask.astype(np.uint8), np.ones((15,15)))
+    border = (dilated - mask).astype(bool)
+
+    ref_pixels = hsv_img[border]
+    if len(ref_pixels) == 0:
+        return 0.0
+
+    ref_mean = np.mean(ref_pixels, axis=0)
+
+    return np.linalg.norm(roi_mean - ref_mean) / 100
+
+
+def compute_ssim_mask(mask, gray_img):
+    ys, xs = np.where(mask)
+
+    if len(xs) == 0:
+        return 1.0
+
+    x1, x2 = xs.min(), xs.max()
+    y1, y2 = ys.min(), ys.max()
+
+    roi = gray_img[y1:y2, x1:x2]
+
+    pad = 10
+    ref = gray_img[max(0,y1-pad):y2+pad, max(0,x1-pad):x2+pad]
+
+    roi = cv2.resize(roi, (32,32))
+    ref = cv2.resize(ref, (32,32))
+
+    score, _ = ssim(roi, ref, full=True)
+    return score
+
+
+class LogicHead(nn.Module):
+    def __init__(self, in_features):
+        super().__init__()
+
+        self.mlp = nn.Sequential(
+            nn.Linear(in_features + 2, 128),
+            nn.ReLU(),
+            nn.Linear(128, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, roi_feat, cdm, ssim):
+        x = torch.cat([roi_feat, cdm, ssim], dim=1)
+        return self.mlp(x)
+
+
+
+
+@ROI_HEADS_REGISTRY.register()
+class LogicROIHeads(StandardROIHeads):
+    def __init__(self, cfg, input_shape):
+        super().__init__(cfg, input_shape)
+
+        feat_dim = self.box_head.output_shape.channels
+        self.logic_head = LogicHead(feat_dim)
+
+        self.logic_loss_weight = 0.2  # λ
+
+    def forward(self, images, features, proposals, targets=None):
+        results, losses = super().forward(images, features, proposals, targets)
+
+        if self.training:
+            logic_losses = []
+
+            for i, instances in enumerate(results):
+
+                if not instances.has("pred_masks"):
+                    continue
+
+                masks = instances.pred_masks.detach().cpu().numpy()
+                img = images.tensor[i].permute(1,2,0).cpu().numpy()
+
+                gray = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+                hsv = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2HSV)
+
+                for j, mask in enumerate(masks):
+
+                    cdm = compute_cdm_mask(mask, hsv)
+                    ssim_score = compute_ssim_mask(mask, gray)
+
+                    logic_target = torch.tensor(
+                        [1.0 if cdm > 0.2 else 0.0],
+                        dtype=torch.float32
+                    ).to(images.tensor.device)
+
+                    roi_feat = instances.pred_boxes.tensor[j].unsqueeze(0)
+
+                    cdm_t = torch.tensor([[cdm]], device=roi_feat.device)
+                    ssim_t = torch.tensor([[ssim_score]], device=roi_feat.device)
+
+                    pred_logic = self.logic_head(roi_feat, cdm_t, ssim_t)
+
+                    loss = nn.BCELoss()(pred_logic, logic_target)
+                    logic_losses.append(loss)
+
+            if len(logic_losses) > 0:
+                losses["loss_logic"] = sum(logic_losses) / len(logic_losses)
+
+        return results, losses
+
+
+
+
+cfg = get_cfg()
+
+cfg.merge_from_file(
+    model_zoo.get_config_file(
+        "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
+    )
+)
+
+# DATA
+cfg.DATASETS.TRAIN = ("dent_train",)
+cfg.DATASETS.TEST = ("dent_val",)
+
+# MODEL
+cfg.MODEL.ROI_HEADS.NAME = "LogicROIHeads"
+cfg.MODEL.ROI_HEADS.NUM_CLASSES = 1
+
+# 🔥 USE PRETRAINED (DON'T CHANGE THIS)
+cfg.MODEL.WEIGHTS = model_zoo.get_checkpoint_url(
+    "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
+)
+
+# A100 UTILIZATION
+cfg.SOLVER.IMS_PER_BATCH = 8   # 🔥 increase batch size
+cfg.DATALOADER.NUM_WORKERS = 4
+
+# LR SETTINGS
+cfg.SOLVER.BASE_LR = 0.0001    # 🔥 lower for stability
+cfg.SOLVER.MAX_ITER = 15000
+
+# 🔥 LR SCHEDULE (VERY IMPORTANT)
+cfg.SOLVER.STEPS = (8000, 12000)
+cfg.SOLVER.GAMMA = 0.1
+
+# ROI SETTINGS
+cfg.MODEL.ROI_HEADS.BATCH_SIZE_PER_IMAGE = 256
+
+# AUGMENTATION
+cfg.INPUT.MIN_SIZE_TRAIN = (640, 800)
+cfg.INPUT.MAX_SIZE_TRAIN = 1333
+
+cfg.OUTPUT_DIR = "/content/output"
+
+
+
+from detectron2.data import detection_utils as utils
+from detectron2.data import transforms as T
+import copy
+import random
+import cv2
+import numpy as np
+
+
+def custom_mapper(dataset_dict):
+    dataset_dict = copy.deepcopy(dataset_dict)
+
+    image = utils.read_image(dataset_dict["file_name"], format="BGR")
+
+    # =========================
+    # CUSTOM AUGMENTATIONS
+    # =========================
+    aug_list = [
+
+    # Lighting (VERY IMPORTANT)
+    T.RandomBrightness(0.7, 1.3),
+    T.RandomContrast(0.7, 1.3),
+
+    # Flip
+    T.RandomFlip(prob=0.5, horizontal=True),
+
+    # Small rotation
+    T.RandomRotation(angle=[-5, 5]),
+]
+    aug_input = T.AugInput(image)
+    transforms = T.AugmentationList(aug_list)(aug_input)
+    image = aug_input.image
+
+    # Apply to annotations
+    annos = [
+        utils.transform_instance_annotations(obj, transforms, image.shape[:2])
+        for obj in dataset_dict["annotations"]
+    ]
+
+    dataset_dict["image"] = torch.as_tensor(image.transpose(2, 0, 1).astype("float32"))
+    dataset_dict["instances"] = utils.annotations_to_instances(annos, image.shape[:2])
+
+    return dataset_dict
+
+
+
+
+from detectron2.engine import DefaultTrainer
+from detectron2.data import build_detection_train_loader
+
+class AugTrainer(DefaultTrainer):
+    @classmethod
+    def build_train_loader(cls, cfg):
+        return build_detection_train_loader(cfg, mapper=custom_mapper)
+
+
+
+        

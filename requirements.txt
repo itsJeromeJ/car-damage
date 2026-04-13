@@ -1,0 +1,6 @@
+torch
+detectron2
+opencv-python
+numpy
+Pillow
+timm

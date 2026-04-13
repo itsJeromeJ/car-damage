@@ -1,0 +1,201 @@
+script for sratch(tray_son)
+
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+! unzip /content/drive/MyDrive/car_damage_jj/tray_2500.v1i.coco-segmentation.zip
+
+#### check the annonation .json file
+import json
+
+json_path = "/content/dent-1/train/_annotations.coco.json"
+
+with open(json_path, "r") as f:
+    data = json.load(f)
+
+for ann in data["annotations"]:
+  ann["category_id"] = 0
+print(data["categories"])
+
+
+# SET THE DATASET LOCATION
+%cd /content/
+
+!git clone https://github.com/facebookresearch/detectron2.git
+%cd detectron2
+!pip install -e .
+
+##
+TRAIN_JSON = "/content/detectron2/train_fixed_annotations.json"
+TRAIN_IMG  = "/content/tray-1/train"
+VAL_JSON   = "/content/detectron2/val_fixed_annotations.json"
+VAL_IMG    = "/content/tray-1/valid"
+
+from detectron2.data.datasets import register_coco_instances
+register_coco_instances("tray_train", {}, TRAIN_JSON, TRAIN_IMG)
+register_coco_instances("tray_val", {}, VAL_JSON, VAL_IMG)
+
+
+##
+from detectron2.config import get_cfg
+from detectron2 import model_zoo
+cfg = get_cfg()
+cfg.merge_from_file(
+    model_zoo.get_config_file(
+        "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
+    )
+)
+cfg.DATASETS.TRAIN = ("tray_train",)
+cfg.DATASETS.TEST = ("tray_val",)
+
+cfg.DATALOADER.NUM_WORKERS = 2
+
+cfg.MODEL.WEIGHTS = model_zoo.get_checkpoint_url(
+    "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
+)
+
+cfg.MODEL.ROI_HEADS.NUM_CLASSES = 1
+
+# =========================
+# TINY OBJECT SETTINGS
+# =========================
+
+cfg.INPUT.MIN_SIZE_TRAIN = (512, 1024)
+cfg.INPUT.MIN_SIZE_TRAIN_SAMPLING = "range"
+cfg.INPUT.MAX_SIZE_TRAIN = 1600
+
+cfg.INPUT.MIN_SIZE_TEST = 1024
+cfg.INPUT.MAX_SIZE_TEST = 1600
+
+cfg.MODEL.RPN.MIN_SIZE = 0
+
+cfg.MODEL.ANCHOR_GENERATOR.SIZES = [[8], [16], [32], [64], [128]]
+
+cfg.MODEL.RPN.PRE_NMS_TOPK_TRAIN = 2000
+cfg.MODEL.RPN.POST_NMS_TOPK_TRAIN = 2000
+
+cfg.MODEL.ROI_HEADS.BATCH_SIZE_PER_IMAGE = 256
+cfg.MODEL.ROI_HEADS.POSITIVE_FRACTION = 0.5
+cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = 0.05
+
+cfg.MODEL.ROI_MASK_HEAD.LOSS_WEIGHT = 2.0
+
+# =========================
+# SOLVER
+# =========================
+
+cfg.SOLVER.IMS_PER_BATCH = 2
+cfg.SOLVER.BASE_LR = 1e-4
+cfg.SOLVER.MAX_ITER = 12000
+cfg.SOLVER.WARMUP_ITERS = 100
+cfg.SOLVER.STEPS = []
+
+cfg.OUTPUT_DIR = "./output_patch"
+
+
+
+
+##
+from detectron2.data import transforms as T
+import torch
+import random
+def custom_mapper(dataset_dict):
+    dataset_dict = dataset_dict.copy()
+
+    image = utils.read_image(dataset_dict["file_name"], format="BGR")
+    h, w = image.shape[:2]
+
+    # 🔥 MIXED TRAINING (patch + full)
+    use_patch = random.random() < 0.7
+
+    if use_patch and len(dataset_dict["annotations"]) > 0:
+        ann = random.choice(dataset_dict["annotations"])
+        x, y, bw, bh = ann["bbox"]
+
+        # 🔥 more context (important for reflection understanding)
+        scale = random.uniform(3.0, 6.0)
+
+        cx, cy = x + bw/2, y + bh/2
+        new_w, new_h = bw * scale, bh * scale
+
+        x1 = int(max(0, cx - new_w/2))
+        y1 = int(max(0, cy - new_h/2))
+        x2 = int(min(w, cx + new_w/2))
+        y2 = int(min(h, cy + new_h/2))
+
+        image = image[y1:y2, x1:x2]
+
+        new_ann = []
+
+        for a in dataset_dict["annotations"]:
+            bx, by, bw, bh = a["bbox"]
+
+            bx -= x1
+            by -= y1
+
+            x2b = bx + bw
+            y2b = by + bh
+
+            bx = max(0, bx)
+            by = max(0, by)
+            x2b = min(image.shape[1], x2b)
+            y2b = min(image.shape[0], y2b)
+
+            bw = x2b - bx
+            bh = y2b - by
+
+            if bw > 1 and bh > 1:
+                a["bbox"] = [bx, by, bw, bh]
+                new_ann.append(a)
+
+        dataset_dict["annotations"] = new_ann
+
+    # -----------------------------
+    # AUGMENTATIONS
+    # -----------------------------
+    aug = T.AugmentationList([
+        T.ResizeShortestEdge((512, 1024), 1600, sample_style="range"),
+        T.RandomFlip(),
+        T.RandomBrightness(0.8, 1.2),
+        T.RandomContrast(0.8, 1.2),
+    ])
+
+    aug_input = T.AugInput(image)
+    transforms = aug(aug_input)
+    image = aug_input.image
+
+    dataset_dict["image"] = torch.as_tensor(
+        image.transpose(2, 0, 1).astype("float32")
+    )
+
+    annos = [
+        utils.transform_instance_annotations(obj, transforms, image.shape[:2])
+        for obj in dataset_dict["annotations"]
+    ]
+
+    dataset_dict["instances"] = utils.annotations_to_instances(
+        annos, image.shape[:2]
+    )
+
+    return dataset_dict
+
+
+##
+from detectron2.engine import DefaultTrainer
+from detectron2.data import build_detection_train_loader
+
+class PatchTrainer(DefaultTrainer):
+    @classmethod
+    def build_train_loader(cls, cfg):
+        from detectron2.data import build_detection_train_loader
+        return build_detection_train_loader(
+            cfg,
+            mapper=custom_mapper,
+        )
+
+
+##
+trainer = PatchTrainer(cfg)
+trainer.resume_or_load(resume=False)
+trainer.train()

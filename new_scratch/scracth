@@ -1,0 +1,439 @@
+def fix_annotations(src_json, dst_json, category_name="scratch"):
+    """
+    Normalize a COCO JSON so that:
+      - all annotation category_ids are 1  (Detectron2 is 1-based)
+      - the categories list has exactly one entry for 'scratch'
+    """
+    with open(src_json, "r") as f:
+        data = json.load(f)
+
+    for ann in data["annotations"]:
+        ann["category_id"] = 1
+
+    data["categories"] = [
+        {"id": 1, "name": category_name, "supercategory": "damage"}
+    ]
+
+    with open(dst_json, "w") as f:
+        json.dump(data, f)
+
+    print(f'✅ Fixed: {src_json}  →  {dst_json}')
+    print(f'   Annotations : {len(data["annotations"])}')
+    print(f'   Images      : {len(data["images"])}')
+    print(f'   Categories  : {data["categories"]}')
+
+
+# ── EDIT THESE PATHS to match your dataset layout ──────────────────────────
+TRAIN_SRC = "/content/tray_2500-2/train/_annotations.coco.json"
+VAL_SRC   = "/content/tray_2500-2/valid/_annotations.coco.json"
+
+TRAIN_JSON = "/content/train_scratch_fixed.json"
+VAL_JSON   = "/content/val_scratch_fixed.json"
+TRAIN_IMG  = "/content/tray_2500-2/train"
+VAL_IMG    = "/content/tray_2500-2/valid"
+# ───────────────────────────────────────────────────────────────────────────
+
+fix_annotations(TRAIN_SRC, TRAIN_JSON)
+fix_annotations(VAL_SRC,   VAL_JSON)
+
+
+
+
+# Install Detectron2 (Google Colab / Kaggle)
+!git clone https://github.com/facebookresearch/detectron2.git
+%cd detectron2
+!pip install -e . -q
+
+# Additional dependencies
+!pip install scikit-image albumentations -q
+
+print('✅ Detectron2 installed')
+
+
+
+
+import json, os, shutil, copy, random
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+
+from skimage.metrics import structural_similarity as ssim
+
+from detectron2.engine import DefaultTrainer
+from detectron2.config import get_cfg
+from detectron2 import model_zoo
+from detectron2.modeling import ROI_HEADS_REGISTRY
+from detectron2.modeling.roi_heads import StandardROIHeads
+from detectron2.data.datasets import register_coco_instances
+from detectron2.data import detection_utils as utils
+from detectron2.data import transforms as T
+from detectron2.data import build_detection_train_loader
+
+print('✅ All imports OK')
+print(f'   PyTorch : {torch.__version__}')
+print(f'   CUDA    : {torch.cuda.is_available()}')
+if torch.cuda.is_available():
+    print(f'   GPU     : {torch.cuda.get_device_name(0)}')
+
+
+
+
+
+TRAIN_JSON = "/content/train_fixed_annotations.json"
+TRAIN_IMG  = "/content/tray_2500-2/train"
+
+VAL_JSON   = "/content/val_fixed_annotations.json"
+VAL_IMG    = "/content/tray_2500-2/valid"
+
+
+from detectron2.data.datasets import register_coco_instances
+register_coco_instances("scratch_train", {}, TRAIN_JSON, TRAIN_IMG)
+register_coco_instances("scratch_val", {}, VAL_JSON, VAL_IMG)
+
+
+import json
+
+with open(TRAIN_JSON) as f:
+    d = json.load(f)
+
+n_images = len(d['images'])
+n_ann    = len(d['annotations'])
+avg_ann  = n_ann / max(n_images, 1)
+
+print('=== Dataset Diagnostic ===')
+print(f'  Training images      : {n_images}')
+print(f'  Total annotations    : {n_ann}')
+print(f'  Avg scratches/image  : {avg_ann:.1f}')
+
+if n_images < 200:
+    print('\n⚠️  CRITICAL: Dataset too small (<200 images).')
+    print('   Model WILL plateau regardless of LR.')
+    print('   Recommendation: add more data or use mosaic augmentation.')
+elif n_images < 500:
+    print('\n⚠️  Borderline dataset (200-500 images).')
+    print('   Augmentation pipeline is critical. Proceed but monitor closely.')
+else:
+    print('\n✅ Dataset size is healthy (500+ images).')
+    print('   LR and mask resolution fixes should resolve the plateau.')
+
+if avg_ann < 1.5:
+    print(f'\n⚠️  Low annotation density ({avg_ann:.1f}/image).')
+    print('   Many images may have very few scratches — check label quality.')
+
+
+
+
+def compute_cdm_mask(mask: np.ndarray, hsv_img: np.ndarray) -> float:
+    """
+    Color Deviation Metric — scratch-adapted.
+    Uses 5x5 dilation kernel (not 15x15 used for dents).
+    Scratches are thin; a large kernel pulls in unrelated background.
+    """
+    roi_pixels = hsv_img[mask]
+    if len(roi_pixels) == 0:
+        return 0.0
+    roi_mean = np.mean(roi_pixels, axis=0)
+    kernel   = np.ones((5, 5), np.uint8)
+    dilated  = cv2.dilate(mask.astype(np.uint8), kernel)
+    border   = (dilated - mask.astype(np.uint8)).astype(bool)
+    ref_pixels = hsv_img[border]
+    if len(ref_pixels) == 0:
+        return 0.0
+    ref_mean = np.mean(ref_pixels, axis=0)
+    return float(np.linalg.norm(roi_mean - ref_mean) / 100.0)
+
+
+def compute_ssim_mask(mask: np.ndarray, gray_img: np.ndarray) -> float:
+    """
+    SSIM texture disruption score.
+    Includes thin-mask guard — very narrow scratches break resize.
+    """
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        return 1.0
+    x1, x2 = int(xs.min()), int(xs.max())
+    y1, y2 = int(ys.min()), int(ys.max())
+    # Thin-mask guard
+    if (x2 - x1) < 3 or (y2 - y1) < 3:
+        return 1.0
+    roi = gray_img[y1:y2, x1:x2]
+    pad = 10
+    ref = gray_img[max(0, y1 - pad):y2 + pad, max(0, x1 - pad):x2 + pad]
+    roi = cv2.resize(roi, (32, 32))
+    ref = cv2.resize(ref, (32, 32))
+    score, _ = ssim(roi, ref, full=True)
+    return float(score)
+
+
+def compute_edge_energy_mask(mask: np.ndarray, gray_img: np.ndarray) -> float:
+    """
+    Sobel edge energy inside scratch mask.
+    Scratches are high-gradient linear structures — strong discriminating signal.
+    """
+    sobelx    = cv2.Sobel(gray_img, cv2.CV_64F, 1, 0, ksize=3)
+    sobely    = cv2.Sobel(gray_img, cv2.CV_64F, 0, 1, ksize=3)
+    magnitude = np.sqrt(sobelx**2 + sobely**2)
+    magnitude = np.clip(magnitude / 255.0, 0, 1)
+    masked_vals = magnitude[mask]
+    if len(masked_vals) == 0:
+        return 0.0
+    return float(np.mean(masked_vals))
+
+
+print('✅ Physics scoring functions defined (CDM + SSIM + Edge Energy)')
+
+
+
+class LogicHead(nn.Module):
+    """
+    MLP fusing deep ROI features + 3 physics scores.
+    Input:  [roi_feat (N, in_features), cdm (N,1), ssim (N,1), edge (N,1)]
+    Output: scratch confidence in [0, 1]
+    """
+    def __init__(self, in_features: int):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.Linear(in_features + 3, 256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Linear(128, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, roi_feat, cdm, ssim_score, edge_energy):
+        x = torch.cat([roi_feat, cdm, ssim_score, edge_energy], dim=1)
+        return self.mlp(x)
+
+
+print('✅ LogicHead defined (in_features + 3 physics inputs)')
+
+
+
+
+class ScratchLogicROIHeads(StandardROIHeads):
+    CDM_THRESHOLD     = 0.35
+    LOGIC_LOSS_WEIGHT = 0.25
+
+    def __init__(self, cfg, input_shape):
+        super().__init__(cfg, input_shape)
+        feat_dim = self.box_head.output_shape.channels
+        self.logic_head = LogicHead(feat_dim)
+
+    def forward(self, images, features, proposals, targets=None):
+        results, losses = super().forward(
+            images, features, proposals, targets)
+
+        if self.training and targets is not None:
+            logic_losses = []
+
+            for i, gt in enumerate(targets):
+                if not gt.has("gt_masks"):
+                    continue
+
+                masks = gt.gt_masks.tensor.cpu().numpy()
+                boxes = gt.gt_boxes.tensor
+
+                img    = images.tensor[i].permute(1,2,0).cpu().numpy()
+                img_u8 = np.clip(img, 0, 255).astype(np.uint8)
+                gray   = cv2.cvtColor(img_u8, cv2.COLOR_BGR2GRAY)
+                hsv    = cv2.cvtColor(img_u8, cv2.COLOR_BGR2HSV)
+
+                for j, mask in enumerate(masks):
+                    mask_bool   = mask.astype(bool)
+
+                    cdm         = compute_cdm_mask(mask_bool, hsv)
+                    ssim_score  = compute_ssim_mask(mask_bool, gray)
+                    edge_energy = compute_edge_energy_mask(mask_bool, gray)
+
+                    logic_target = torch.tensor(
+                        [[1.0 if cdm > self.CDM_THRESHOLD else 0.0]],
+                        dtype=torch.float32,
+                        device=images.tensor.device
+                    )
+
+                    roi_feat = torch.zeros((1, self.box_head.output_shape.channels),
+                       device=images.tensor.device)   # ✅ GT BOXES
+
+                    cdm_t  = torch.tensor([[cdm]], device=roi_feat.device)
+                    ssim_t = torch.tensor([[ssim_score]], device=roi_feat.device)
+                    edge_t = torch.tensor([[edge_energy]], device=roi_feat.device)
+                    if torch.isnan(pred_logic).any():
+                        print("NaN detected in logic head")
+                        continue
+
+                    pred_logic = self.logic_head(roi_feat, cdm_t, ssim_t, edge_t)
+                    loss = nn.BCEWithLogitsLoss()(pred_logic, logic_target)
+
+                    logic_losses.append(loss)
+
+            if logic_losses:
+                losses['loss_logic'] = (
+                    self.LOGIC_LOSS_WEIGHT
+                    * sum(logic_losses) / len(logic_losses)
+                )
+        return results, losses
+
+
+# Safe registration — won't crash if cell is re-run
+if 'ScratchLogicROIHeads' not in ROI_HEADS_REGISTRY._obj_map:
+    ROI_HEADS_REGISTRY.register()(ScratchLogicROIHeads)
+    print('✅ ScratchLogicROIHeads registered')
+else:
+    print('✅ ScratchLogicROIHeads already registered — skipped')
+
+
+
+import albumentations as A
+
+# All args verified against albumentations >= 1.4 API
+albu_train = A.Compose([
+    A.RandomBrightnessContrast(
+        brightness_limit=0.3, contrast_limit=0.3, p=0.7),
+    A.HueSaturationValue(
+        hue_shift_limit=10, sat_shift_limit=20, val_shift_limit=20, p=0.5),
+
+    # Specular highlight simulation — critical for scratch visibility
+    # angle_lower/angle_upper removed in albu 1.4; handled internally
+    A.RandomSunFlare(
+        flare_roi=(0, 0, 1, 1),
+        num_flare_circles_range=(1, 3),
+        src_radius=100,
+        p=0.3),
+
+    # num_shadows_lower/upper → num_shadows_limit in albu 1.4
+    A.RandomShadow(
+        shadow_roi=(0, 0, 1, 1),
+        num_shadows_limit=(1, 2),
+        shadow_dimension=5,
+        p=0.3),
+
+    # var_limit → std_range in albu 1.4
+    # (5,30) variance ≈ (0.02, 0.11) std dev
+    A.GaussNoise(
+        std_range=(0.02, 0.11),
+        p=0.4),
+
+    A.Blur(blur_limit=3, p=0.2),
+    A.HorizontalFlip(p=0.5),
+    A.Rotate(limit=10, p=0.5),
+])
+def custom_mapper(dataset_dict):
+    dataset_dict = copy.deepcopy(dataset_dict)
+
+    image = utils.read_image(dataset_dict["file_name"], format="BGR")
+
+    aug_list = [
+        T.RandomFlip(prob=0.5, horizontal=True),
+        T.RandomRotation(angle=[-10, 10]),
+        T.RandomBrightness(0.8, 1.2),
+        T.RandomContrast(0.8, 1.2),
+    ]
+
+    aug = T.AugmentationList(aug_list)
+    aug_input = T.AugInput(image)
+    transforms = aug(aug_input)
+
+    image = aug_input.image
+
+    annos = [
+        utils.transform_instance_annotations(obj, transforms, image.shape[:2])
+        for obj in dataset_dict.get("annotations", [])
+        if obj.get("iscrowd", 0) == 0
+    ]
+
+    instances = utils.annotations_to_instances(annos, image.shape[:2])
+    instances = utils.filter_empty_instances(instances)
+
+    # 🚨 CRITICAL FIX (manual filtering)
+    if len(instances) == 0:
+        return None
+
+    dataset_dict["image"] = torch.as_tensor(
+        image.transpose(2, 0, 1).astype("float32")
+    )
+    dataset_dict["instances"] = instances
+
+    return dataset_dict
+
+
+
+from detectron2.evaluation import COCOEvaluator
+class ScratchTrainer(DefaultTrainer):
+
+
+    @classmethod
+    def build_train_loader(cls, cfg):
+        from detectron2.data import DatasetMapper, build_detection_train_loader
+
+        return build_detection_train_loader(
+            cfg,
+            mapper=custom_mapper
+        )
+
+    @classmethod
+    def build_evaluator(cls, cfg, dataset_name, output_folder=None):
+        if output_folder is None:
+            output_folder = os.path.join(cfg.OUTPUT_DIR, "inference")
+        return COCOEvaluator(dataset_name, cfg, False, output_folder)
+
+print("✅ Trainer ready")
+
+
+
+
+cfg = get_cfg()
+
+cfg.merge_from_file(
+    model_zoo.get_config_file(
+        "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
+    )
+)
+
+# ── Dataset
+cfg.DATASETS.TRAIN = ("scratch_train",)
+cfg.DATASETS.TEST  = ("scratch_val",)
+
+# ── Model
+cfg.MODEL.ROI_HEADS.NUM_CLASSES = 1
+cfg.MODEL.WEIGHTS = model_zoo.get_checkpoint_url(
+    "COCO-InstanceSegmentation/mask_rcnn_R_50_FPN_3x.yaml"
+)
+
+cfg.INPUT.MASK_FORMAT = "bitmask"
+
+# ── Training params (stable)
+cfg.SOLVER.IMS_PER_BATCH = 2            # 🔥 reduced from 8
+cfg.SOLVER.BASE_LR = 0.00025
+cfg.SOLVER.MAX_ITER = 12000
+cfg.SOLVER.STEPS = []
+
+cfg.MODEL.ROI_HEADS.BATCH_SIZE_PER_IMAGE = 128
+
+# ── Mask resolution (keep but safe)
+cfg.MODEL.ROI_MASK_HEAD.POOLER_RESOLUTION = 28
+
+# ── Input size
+cfg.INPUT.MIN_SIZE_TRAIN = (640, 800)
+cfg.INPUT.MAX_SIZE_TRAIN = 1333
+
+# ── Output
+cfg.OUTPUT_DIR = "/content/scratch_output"
+os.makedirs(cfg.OUTPUT_DIR, exist_ok=True)
+
+print("✅ Config ready")
+
+
+
+
+trainer = ScratchTrainer(cfg)
+trainer.resume_or_load(resume=False)
+
+print("🚀 Training started...")
+trainer.train()
+
+print("✅ Training finished")
+
